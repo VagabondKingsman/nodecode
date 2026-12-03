@@ -253,3 +253,13 @@ BODY's end closes its stdin."
   (is (null (nle::terminal-refusal '(:rpc nil) nil '("rpc"))))
   (is (search "rpc [SESSION-ID]" (nle::launch-help-text)))
   (is (search "usage: nodecode rpc [SESSION-ID [--cursor N]]" (nle::launch-help-text "rpc"))))
+
+(deftest rpc-turn-ended-p-tells-the-end-of-a-turn ()
+  ;; A program that let go of stdin waits for the frame that ends its turn,
+  ;; not for any frame: the ones before it are the turn still speaking.
+  (is (nle::rpc-turn-ended-p "{\"payload\":{\"frame\":{\"event\":{\"type\":\"turn.completed\"}}}}"))
+  (is (nle::rpc-turn-ended-p "{\"payload\":{\"frame\":{\"event\":{\"type\":\"turn.failed\"}}}}"))
+  (is (nle::rpc-turn-ended-p "{\"payload\":{\"frame\":{\"event\":{\"type\":\"turn.cancelled\"}}}}"))
+  (is (not (nle::rpc-turn-ended-p "{\"payload\":{\"frame\":{\"event\":{\"type\":\"item_delta\"}}}}")))
+  (is (not (nle::rpc-turn-ended-p "{\"sequence\":0,\"payload\":{\"type\":\"sync_protocol_error\"}}"))))
+
