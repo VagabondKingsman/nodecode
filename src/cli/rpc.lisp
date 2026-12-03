@@ -60,6 +60,19 @@ that gateway's handshake, before it gives up.")
 attached -- WHY, the dial's own words: the organism that published PORT went
 between its sidecar's read and the dial, so another is looked for."))
 
+(defun rpc-turn-ended-p (message)
+  "T when MESSAGE, a sync frame as it arrived, is the frame that ends a turn.
+A program that let go of stdin is waiting for exactly this one: the frames
+before it are the turn still speaking."
+  (and (or (search "\"turn.completed\"" message)
+           (search "\"turn.failed\"" message)
+           (search "\"turn.cancelled\"" message))
+       t))
+
+(defvar *rpc-drain-seconds* 600
+  "After its program lets go of STDIN, a shell with a turn in flight keeps the
+pipe open this long, so the turn's frames still reach that program.")
+
 (defun run-rpc (&key port token session-id cursor (input *standard-input*) (output *standard-output*)
                      on-end)
   "Attach to the gateway at PORT as SESSION-ID's shell, resumed past CURSOR
@@ -77,6 +90,8 @@ before anything reaches OUTPUT."
   (let ((ws (gateway-client port token))
         (lock (bt2:make-lock :name "rpc-output"))
         (attached nil)
+        (pending 0)
+        (eof (list nil))
         (ready (bt2:make-semaphore :name "rpc-attached"))
         (done (bt2:make-semaphore :name "rpc-done"))
         (outcome (list nil)))
@@ -93,7 +108,17 @@ before anything reaches OUTPUT."
       (wsd:on :message ws
               (lambda (message)
                 (if attached
-                    (say message)
+                    (progn
+                      (say message)
+                      ;; The turn a program asked for is still running after it let
+                      ;; go of stdin: wait for the frame that ends it, or the
+                      ;; program reads silence it cannot tell from success.
+                      (when (and (plusp pending) (rpc-turn-ended-p message))
+                        (decf pending)
+                        ;; Only a pipe already closed ends the shell: a turn
+                        ;; ending while its program still writes is a turn, not
+                        ;; the end.
+                        (when (and (car eof) (zerop pending)) (end :eof))))
                     (handler-case
                         (let ((frame (nlk:decode-sync-message message)))
                           (case (nlk:sync-message-type frame)
@@ -131,13 +156,19 @@ before anything reaches OUTPUT."
                   while (and line (null (car outcome)))
                   do (let ((text (string-trim '(#\Space #\Tab #\Return) line)))
                        (when (plusp (length text))
+                         (when (search "\"start_turn\"" text) (incf pending))
                          (handler-case (wsd:send ws (rpc-command-text text session-id))
                            (nlk:protocol-error (condition)
                              (say (nlk::encode-sync-protocol-error
                                    (string-downcase (nlk:protocol-error-code condition))
                                    (nlk:protocol-error-message condition))))
                            (error (condition) (end (format nil "send: ~a" condition))))))
-                  finally (end :eof))))
+                  finally (setf (car eof) t)
+                          (if (plusp pending)
+                                 (spawn "rpc-drain"
+                                        (sleep *rpc-drain-seconds*)
+                                        (when (plusp pending) (end :eof)))
+                                 (end :eof)))))
         ;; Parked for the connection's life, a ping each idle beat so the
         ;; gateway's read timeout never takes a quiet program for a dead one,
         ;; and a ping a dead socket refuses is the gateway's end.
